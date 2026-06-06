@@ -1,0 +1,20 @@
+{
+  "name": "odh-cli",
+  "version": "0.1.0",
+  "description": "Batch Anki card creation from word lists and PDF books, reusing ODH dictionary scripts",
+  "type": "module",
+  "bin": {
+    "odh-cli": "./src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.17",
+    "better-sqlite3": "^12.10.0",
+    "commander": "^13.1.0",
+    "linkedom": "^0.18.12",
+    "pdfjs-dist": "^4.10.38"
+  }
+}

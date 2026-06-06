@@ -1,0 +1,18 @@
+{
+  "deckname": "KET",
+  "typename": "Basic",
+  "expression": "Front",
+  "definition": "Back",
+  "sentence": "",
+  "url": "",
+  "tags": "ODH",
+  "audio": "Front",
+  "preferredaudio": "0",
+  "dict": "encn_Collins",
+  "maxcontext": 1,
+  "maxexample": 2,
+  "duplicate": true,
+  "lookupDelayMs": 500,
+  "lookupRetries": 2,
+  "ankiHost": "http://127.0.0.1:8765"
+}

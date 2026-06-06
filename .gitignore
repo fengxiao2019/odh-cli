@@ -1,2 +1,4 @@
 node_modules/
 *.sqlite
+ODH/
+odh-cli/odh.config.json
