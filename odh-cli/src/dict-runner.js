@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 import { parseHTML } from 'linkedom';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ODH_DICT_DIR = path.resolve(__dirname, '../../ODH/src/dict');
+const ODH_DICT_DIR = path.resolve(__dirname, 'dict');
 
 let dictInstance = null;
 let dictName = null;
