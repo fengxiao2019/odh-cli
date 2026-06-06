@@ -13,7 +13,7 @@ import { buildNotedef } from './note-builder.js';
 import { formatNote } from './format-note.js';
 import { AnkiConnect } from './ankiconnect.js';
 import { generateTextAudio } from './tts.js';
-import { backfillDeck } from './backfill.js';
+import { backfillDeck, statsDeck } from './backfill.js';
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -53,12 +53,14 @@ function printSummary(results) {
   const noCtx = results.filter((r) => r.status === 'no_context').length;
   const failed = results.filter((r) => r.status === 'lookup_failed').length;
   const pushed = results.filter((r) => r.ankiId).length;
+  const skipped = results.filter((r) => r.status === 'skipped').length;
 
   console.log('\n--- Summary ---');
   console.log(`Total:       ${results.length}`);
   console.log(`With context: ${ok}`);
   console.log(`No context:  ${noCtx}`);
   console.log(`Lookup fail: ${failed}`);
+  if (skipped) console.log(`Skipped:     ${skipped}`);
   if (pushed) console.log(`Pushed:      ${pushed}`);
 }
 
@@ -130,21 +132,34 @@ async function main() {
     .option('--config <path>', 'Config JSON path')
     .option('--dry-run', 'Preview without pushing to Anki')
     .option('--output <path>', 'Write full report JSON (useful with --dry-run)')
-    .option('--deck <name>', 'Deck name override (for --backfill)')
+    .option('--deck <name>', 'Deck name override (for --backfill / --stats)')
     .option('--backfill', 'Backfill missing Sentence / Audio fields on existing notes')
+    .option('--stats', 'Scan deck and print gap statistics (no modifications)')
+    .option('--resume', 'Resume from last checkpoint (with --backfill)')
     .parse();
 
   const opts = program.opts();
+
+  if (opts.stats) {
+    const overrides = {};
+    if (opts.deck) overrides.deckname = opts.deck;
+    const options = loadConfig(opts.config, overrides);
+    await statsDeck({ deckName: options.deckname, options });
+    return;
+  }
 
   if (opts.backfill) {
     const overrides = {};
     if (opts.deck) overrides.deckname = opts.deck;
     const options = loadConfig(opts.config, overrides);
+    const limit = opts.limit ? parseInt(opts.limit, 10) : 0;
     await backfillDeck({
       deckName: options.deckname,
       options,
       dryRun: !!opts.dryRun,
       outputPath: opts.output || null,
+      limit: Number.isNaN(limit) ? 0 : limit,
+      resume: !!opts.resume,
     });
     return;
   }
@@ -160,7 +175,7 @@ async function main() {
   }
 
   if (!opts.words) {
-    console.error('Error: --words is required (unless using --backfill, --import-corpus, or --query)');
+    console.error('Error: --words is required (unless using --backfill, --stats, --import-corpus, or --query)');
     process.exit(1);
   }
 
@@ -208,6 +223,26 @@ async function main() {
     console.log(`AnkiConnect: v${version}`);
   }
 
+  // Dedup: check for existing notes before creating
+  let existingExpressions = new Set();
+  if (!opts.dryRun) {
+    const anki = new AnkiConnect(options.ankiHost);
+    const existingIds = await anki.findNotes(`deck:${options.deckname}`);
+    if (existingIds?.length) {
+      for (let i = 0; i < existingIds.length; i += 200) {
+        const batch = existingIds.slice(i, i + 200);
+        const infos = await anki.notesInfo(batch);
+        for (const info of infos) {
+          const expr = info.fields?.[options.expression]?.value?.trim()?.toLowerCase();
+          if (expr) existingExpressions.add(expr);
+        }
+      }
+    }
+    if (existingExpressions.size > 0) {
+      console.log(`Existing notes in deck: ${existingExpressions.size}`);
+    }
+  }
+
   const results = [];
   try {
     for (let i = 0; i < words.length; i++) {
@@ -215,6 +250,13 @@ async function main() {
       process.stdout.write(`[${i + 1}/${words.length}] ${word} ... `);
 
       try {
+        // Dedup check
+        if (!opts.dryRun && existingExpressions.has(word.toLowerCase())) {
+          console.log('SKIP (already in deck)');
+          results.push({ word, status: 'skipped' });
+          continue;
+        }
+
         const result = await processWord(word, lookup, options, weekTag);
 
         if (result.status === 'lookup_failed') {

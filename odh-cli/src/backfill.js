@@ -7,11 +7,19 @@
  * Per-word flow (deduplicated by expression):
  *   1. Dict lookup → extract sentence (first <span class='eng_sent'>) + audio URL (audios[0])
  *   2. For each note with that expression:
- *      - Sentence empty & dict has example → update sentence field
+ *      - Sentence empty/bad & example available → update sentence field
  *      - Sentence exists & no [sound:...] → generate TTS → append [sound:...]
  *      - Audio empty & dict has audio URL → download mp3 → storeMediaFile → set audio=[sound:...]
+ *
+ * Modes:
+ *   --backfill      Full repair (default)
+ *   --stats         Scan-only, print gap statistics
+ *   --limit N       Process at most N expressions
+ *   --resume        Skip expressions already in the checkpoint file
  */
 
+import fs from 'fs';
+import path from 'path';
 import { AnkiConnect } from './ankiconnect.js';
 import { loadDictionary, lookupWord } from './dict-runner.js';
 import { generateTextAudio } from './tts.js';
@@ -20,18 +28,10 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/**
- * Strip HTML tags, keep text content.
- */
 function stripHtml(html) {
   return html.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-/**
- * Extract the first English example sentence from a Collins definition HTML string.
- * Looks for <span class="eng_sent">...</span> inside <ul class="sents">.
- * Returns null if no example sentence found.
- */
 function extractSentenceFromDefinition(definitionHtml) {
   if (!definitionHtml) return null;
   const match = definitionHtml.match(/<span\s+class=["']eng_sent["'][^>]*>(.+?)<\/span>/i);
@@ -39,10 +39,6 @@ function extractSentenceFromDefinition(definitionHtml) {
   return stripHtml(match[1]) || null;
 }
 
-/**
- * Fallback example sentences for words Collins doesn't provide examples for.
- * KET-level, simple sentences with <b>word</b> markup.
- */
 const FALLBACK_SENTENCES = {
   optician: "I went to the <b>optician</b> to get new glasses.",
   juggler: "The <b>juggler</b> threw five balls into the air.",
@@ -68,9 +64,6 @@ const FALLBACK_SENTENCES = {
   typography: "Good <b>typography</b> makes a website easier to read.",
 };
 
-/**
- * Get an example sentence for a word: first try dict, then fallback.
- */
 function getExampleSentence(dictResult, expression) {
   if (dictResult?.[0]?.definitions?.[0]) {
     const fromDict = extractSentenceFromDefinition(dictResult[0].definitions[0]);
@@ -79,10 +72,6 @@ function getExampleSentence(dictResult, expression) {
   return FALLBACK_SENTENCES[expression.toLowerCase()] || null;
 }
 
-/**
- * Check if a sentence is "bad" — just the word itself, a heading, a fragment, or non-English.
- * Returns true if the sentence should be replaced with a dict example.
- */
 function isBadSentence(sentenceHtml, expression) {
   const clean = sentenceHtml
     .replace(/<[^>]+>/g, '')
@@ -90,32 +79,25 @@ function isBadSentence(sentenceHtml, expression) {
     .replace(/&nbsp;/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!clean) return false; // empty is handled separately
+  if (!clean) return false;
 
-  // Just the word itself (with optional plural -s, punctuation)
   const wordOnly = clean.replace(/[.,;:!?'"()\[\]\s]+$/g, '').trim();
   if (wordOnly.toLowerCase() === expression.toLowerCase()) return true;
   if (wordOnly.toLowerCase() === expression.toLowerCase() + 's') return true;
 
-  // Word count ≤ 2 is almost certainly not a real sentence
   const words = clean.split(/\s+/);
   if (words.length <= 2) return true;
 
-  // Starts/ends like a dictionary entry, heading, or label (colon, semicolon, no verb)
   if (/^[A-Z][a-z]+:/.test(clean) && words.length <= 4) return true;
   if (/^noun:?$/i.test(clean)) return true;
   if (/^Synonyms:/i.test(clean)) return true;
 
-  // Mostly CJK characters (Chinese/Japanese) — not an English sentence
   const cjkCount = (clean.match(/[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]/g) || []).length;
   if (cjkCount > clean.length * 0.3) return true;
 
   return false;
 }
 
-/**
- * Download an audio file from a URL, return base64-encoded data.
- */
 async function downloadAudio(url) {
   try {
     const res = await fetch(url, {
@@ -130,12 +112,54 @@ async function downloadAudio(url) {
 }
 
 /**
- * Collect all notes from a deck and identify what each note needs.
- * Returns { notes, needsMap } where needsMap is expression → { noteIds, needsSentence, needsSentenceAudio, needsWordAudio }
+ * Validate that the configured field names exist in the Anki model.
+ * Returns array of missing field names, or empty if all valid.
+ */
+async function validateConfig(anki, options) {
+  const modelName = options.typename;
+  if (!modelName) return ['typename not configured'];
+
+  let modelNames;
+  try {
+    modelNames = await anki.invoke('modelNames');
+  } catch {
+    return ['could not fetch model names'];
+  }
+
+  if (!modelNames.includes(modelName)) {
+    return [`model "${modelName}" not found. Available: ${modelNames.join(', ')}`];
+  }
+
+  let fieldNames;
+  try {
+    fieldNames = await anki.invoke('modelFieldNames', { modelName });
+  } catch {
+    return [`could not fetch fields for model "${modelName}"`];
+  }
+
+  const missing = [];
+  const checks = [
+    ['expression', options.expression],
+    ['sentence', options.sentence],
+    ['audio', options.audio],
+    ['definition', options.definition],
+    ['url', options.url],
+  ];
+  for (const [key, field] of checks) {
+    if (field && !fieldNames.includes(field)) {
+      missing.push(`${key} → "${field}" (not in model)`);
+    }
+  }
+  return missing;
+}
+
+/**
+ * Scan deck and build needs map.
+ * Returns { notesMap, needsMap, stats }
  */
 async function scanDeck(anki, deckName, options) {
   const noteIds = await anki.findNotes(`deck:${deckName}`);
-  if (!noteIds?.length) return { notes: [], needsMap: new Map() };
+  if (!noteIds?.length) return { notesMap: new Map(), needsMap: new Map(), stats: null };
 
   const allNotes = [];
   for (let i = 0; i < noteIds.length; i += 100) {
@@ -144,12 +168,19 @@ async function scanDeck(anki, deckName, options) {
     allNotes.push(...infos);
   }
 
-  // Build needs map: expression → { noteIds, needsSentence, needsSentenceAudio, needsWordAudio }
   const needsMap = new Map();
+  const stats = {
+    total: 0,
+    emptySentence: 0,
+    badSentence: 0,
+    missingSentenceAudio: 0,
+    missingWordAudio: 0,
+  };
 
   for (const note of allNotes) {
     const expr = note.fields?.expression?.value?.trim();
     if (!expr) continue;
+    stats.total++;
 
     const sentenceField = options.sentence || 'sentence';
     const audioField = options.audio || 'audio';
@@ -159,6 +190,11 @@ async function scanDeck(anki, deckName, options) {
     const sentenceIsBad = hasSentence && isBadSentence(sentence, expr);
     const hasSentenceAudio = sentence.includes('[sound:');
     const hasWordAudio = audio.trim().length > 0;
+
+    if (!hasSentence) stats.emptySentence++;
+    if (sentenceIsBad) stats.badSentence++;
+    if (hasSentence && !hasSentenceAudio) stats.missingSentenceAudio++;
+    if (!hasWordAudio) stats.missingWordAudio++;
 
     if (hasSentence && !sentenceIsBad && hasSentenceAudio && hasWordAudio) continue;
 
@@ -178,13 +214,76 @@ async function scanDeck(anki, deckName, options) {
     notesMap.set(note.noteId, note);
   }
 
-  return { notesMap, needsMap };
+  return { notesMap, needsMap, stats };
+}
+
+// ─── Checkpoint (resume) support ─────────────────────────────────
+
+const CHECKPOINT_DIR = path.resolve('.odh-checkpoints');
+const CHECKPOINT_FILE = (deckName) => path.join(CHECKPOINT_DIR, `${deckName}.json`);
+
+function loadCheckpoint(deckName) {
+  try {
+    if (fs.existsSync(CHECKPOINT_FILE(deckName))) {
+      return new Set(JSON.parse(fs.readFileSync(CHECKPOINT_FILE(deckName), 'utf8')));
+    }
+  } catch {}
+  return new Set();
+}
+
+function saveCheckpoint(deckName, completed) {
+  if (!fs.existsSync(CHECKPOINT_DIR)) fs.mkdirSync(CHECKPOINT_DIR, { recursive: true });
+  fs.writeFileSync(CHECKPOINT_FILE(deckName), JSON.stringify([...completed]), 'utf8');
+}
+
+// ─── Main entry points ──────────────────────────────────────────
+
+/**
+ * Stats-only mode: scan and print gap statistics, no modifications.
+ */
+export async function statsDeck({ deckName, options }) {
+  const anki = new AnkiConnect(options.ankiHost);
+  const version = await anki.getVersion();
+  if (!version) {
+    console.error('Error: AnkiConnect not available.');
+    process.exit(1);
+  }
+  console.log(`AnkiConnect: v${version}`);
+  console.log(`Deck: ${deckName}\n`);
+
+  const configErrors = await validateConfig(anki, options);
+  if (configErrors.length) {
+    console.error('Config validation failed:');
+    for (const e of configErrors) console.error(`  - ${e}`);
+    process.exit(1);
+  }
+
+  console.log('Scanning deck...');
+  const { stats } = await scanDeck(anki, deckName, options);
+  if (!stats) {
+    console.log('Deck is empty or not found.');
+    return;
+  }
+
+  console.log(`\nDeck: ${deckName}  |  Total notes with expression: ${stats.total}`);
+  console.log('─'.repeat(50));
+  console.log(`  Empty sentences:         ${stats.emptySentence}`);
+  console.log(`  Bad sentences:           ${stats.badSentence}`);
+  console.log(`  Missing sentence audio:  ${stats.missingSentenceAudio}`);
+  console.log(`  Missing word audio:      ${stats.missingWordAudio}`);
+  console.log('─'.repeat(50));
+  const healthy = stats.total - new Set([
+    ...Array(stats.emptySentence).fill(0),
+  ]).size;
 }
 
 /**
- * Main backfill entry point.
+ * Full backfill mode.
  */
-export async function backfillDeck({ deckName, options, dryRun = false, outputPath = null }) {
+export async function backfillDeck({
+  deckName, options, dryRun = false, outputPath = null,
+  limit = 0, resume = false, statsOnly = false,
+}) {
   const anki = new AnkiConnect(options.ankiHost);
   const version = await anki.getVersion();
   if (!version) {
@@ -195,8 +294,17 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
   console.log(`Deck: ${deckName}`);
   console.log(`Dictionary: ${options.dict}`);
   console.log(`Voice: ${options.ttsVoice}`);
-  if (dryRun) console.log('Mode: DRY RUN\n');
-  else console.log('');
+  if (dryRun) console.log('Mode: DRY RUN');
+  if (limit > 0) console.log(`Limit: ${limit} expressions`);
+  console.log('');
+
+  // Validate config
+  const configErrors = await validateConfig(anki, options);
+  if (configErrors.length) {
+    console.error('Config validation failed:');
+    for (const e of configErrors) console.error(`  - ${e}`);
+    process.exit(1);
+  }
 
   await loadDictionary(options.dict, options);
 
@@ -209,17 +317,32 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
     return [];
   }
 
-  const results = [];
-  let i = 0;
+  // Apply resume (skip already-completed expressions)
+  const checkpoint = resume ? loadCheckpoint(deckName) : new Set();
+  if (resume && checkpoint.size > 0) {
+    console.log(`Resume: skipping ${checkpoint.size} already-completed expressions.\n`);
+  }
 
-  for (const [exprKey, needs] of needsMap) {
-    i++;
+  // Build ordered list, apply limit, filter resume
+  let expressionList = [...needsMap.entries()];
+  if (limit > 0) expressionList = expressionList.slice(0, limit);
+
+  const results = [];
+  let processed = 0;
+
+  for (const [exprKey, needs] of expressionList) {
     // Get original expression from first note
     const firstNoteId = needs.noteIds[0];
     const firstNote = notesMap.get(firstNoteId);
     const expression = firstNote?.fields?.expression?.value?.trim() || exprKey;
 
-    process.stdout.write(`[${i}/${needsMap.size}] ${expression} ... `);
+    // Resume: skip if already completed
+    if (resume && checkpoint.has(expression.toLowerCase())) {
+      continue;
+    }
+
+    processed++;
+    process.stdout.write(`[${processed}/${Math.min(needsMap.size, limit || needsMap.size)}] ${expression} ... `);
 
     const reportEntry = {
       expression,
@@ -227,7 +350,6 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
       sentenceFilled: 0,
       sentenceAudioAdded: 0,
       wordAudioAdded: 0,
-      skipped: 0,
       errors: [],
     };
 
@@ -237,10 +359,8 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
       dictResult = await lookupWord(expression, options.lookupRetries);
     }
 
-    // Extract sentence from dict (with fallback)
     let exampleSentence = getExampleSentence(dictResult, expression);
 
-    // Extract audio URL from dict
     let audioUrl = null;
     if (dictResult?.[0]?.audios?.length > 0) {
       audioUrl = dictResult[0].audios[Number(options.preferredaudio) || 0];
@@ -263,9 +383,7 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
       // 1. Fill / Replace Sentence
       let effectiveSentence = currentSentence;
       if (needsReplaceSentence) {
-        // Strip any old [sound:...] from the example sentence (it'll get fresh TTS)
-        const cleanExample = exampleSentence;
-        const boldSentence = cleanExample.replace(
+        const boldSentence = exampleSentence.replace(
           new RegExp(`\\b(${escapeRegex(expression)})\\b`, 'gi'),
           '<b>$1</b>'
         );
@@ -287,8 +405,6 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
       }
 
       // 2. Sentence Audio (TTS)
-      // After replacing a bad sentence, always regenerate TTS.
-      // But if sentence is bad and we have no replacement, skip TTS entirely.
       const needsNewTts = needsReplaceSentence
         ? true
         : (!sentenceIsBad && !hasSentenceAudio && !effectiveSentence.includes('[sound:'));
@@ -300,7 +416,7 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
             console.log(`    TTS → ${cleanText.substring(0, 60)}...`);
             reportEntry.sentenceAudioAdded++;
           } else {
-            const tts = generateTextAudio(cleanText, expression, options.ttsVoice);
+            const tts = generateTextAudio(cleanText, expression, options.ttsVoice, 2);
             if (tts) {
               try {
                 await anki.storeMediaFile(tts.filename, tts.data);
@@ -350,9 +466,15 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
     console.log(parts.length ? parts.join(', ') : 'ok (no changes)');
     results.push(reportEntry);
 
-    // Delay between dict lookups (only if we actually called the dict)
+    // Save checkpoint
+    if (!dryRun) {
+      checkpoint.add(expression.toLowerCase());
+      saveCheckpoint(deckName, checkpoint);
+    }
+
+    // Delay between dict lookups
     if (needs.needsSentence || needs.needsWordAudio) {
-      if (i < needsMap.size && options.lookupDelayMs > 0) {
+      if (processed < expressionList.length && options.lookupDelayMs > 0) {
         await sleep(options.lookupDelayMs);
       }
     }
@@ -372,7 +494,6 @@ export async function backfillDeck({ deckName, options, dryRun = false, outputPa
   console.log(`Errors:               ${totalErrors}`);
 
   if (outputPath) {
-    const fs = await import('fs');
     fs.writeFileSync(outputPath, JSON.stringify(results, null, 2), 'utf8');
     console.log(`Report: ${outputPath}`);
   }

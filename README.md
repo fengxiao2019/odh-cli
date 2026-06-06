@@ -25,7 +25,7 @@ npm install
 node src/cli.js --words data/week-13.csv --book book.pdf --config odh.config.json
 ```
 
-Looks up each word in the dictionary (Collins by default), finds an example sentence in the PDF, generates TTS audio, and pushes cards to Anki.
+Looks up each word in the dictionary (Collins by default), finds an example sentence in the PDF, generates TTS audio, and pushes cards to Anki. Automatically skips words that already exist in the target deck.
 
 ### 2. Backfill missing fields on an existing deck
 
@@ -93,7 +93,10 @@ Card creation:
 
 Backfill:
   --backfill            Repair existing deck
+  --stats               Scan deck, print gap stats (no changes)
   --deck <name>         Deck name (overrides config)
+  --limit <N>           Process at most N expressions (with --backfill)
+  --resume              Skip already-completed expressions (with --backfill)
 
 Corpus:
   --import-corpus <path>  Build SQLite corpus from epubs
