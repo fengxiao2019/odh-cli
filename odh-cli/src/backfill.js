@@ -24,6 +24,8 @@ import { AnkiConnect } from './ankiconnect.js';
 import { loadDictionary, lookupWord } from './dict-runner.js';
 import { generateTextAudio } from './tts.js';
 
+// ─── Utilities ──────────────────────────────────────────────────
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -32,11 +34,16 @@ function stripHtml(html) {
   return html.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// ─── Sentence extraction ────────────────────────────────────────
+
 function extractSentenceFromDefinition(definitionHtml) {
   if (!definitionHtml) return null;
   const match = definitionHtml.match(/<span\s+class=["']eng_sent["'][^>]*>(.+?)<\/span>/i);
-  if (!match) return null;
-  return stripHtml(match[1]) || null;
+  return match ? stripHtml(match[1]) || null : null;
 }
 
 const FALLBACK_SENTENCES = {
@@ -72,6 +79,8 @@ function getExampleSentence(dictResult, expression) {
   return FALLBACK_SENTENCES[expression.toLowerCase()] || null;
 }
 
+// ─── Bad sentence detection ─────────────────────────────────────
+
 function isBadSentence(sentenceHtml, expression) {
   const clean = sentenceHtml
     .replace(/<[^>]+>/g, '')
@@ -98,6 +107,8 @@ function isBadSentence(sentenceHtml, expression) {
   return false;
 }
 
+// ─── Audio download ─────────────────────────────────────────────
+
 async function downloadAudio(url) {
   try {
     const res = await fetch(url, {
@@ -110,6 +121,16 @@ async function downloadAudio(url) {
     return null;
   }
 }
+
+// ─── Config validation ──────────────────────────────────────────
+
+const FIELD_CHECKS = [
+  ['expression', 'expression'],
+  ['sentence', 'sentence'],
+  ['audio', 'audio'],
+  ['definition', 'definition'],
+  ['url', 'url'],
+];
 
 /**
  * Validate that the configured field names exist in the Anki model.
@@ -138,20 +159,15 @@ async function validateConfig(anki, options) {
   }
 
   const missing = [];
-  const checks = [
-    ['expression', options.expression],
-    ['sentence', options.sentence],
-    ['audio', options.audio],
-    ['definition', options.definition],
-    ['url', options.url],
-  ];
-  for (const [key, field] of checks) {
-    if (field && !fieldNames.includes(field)) {
-      missing.push(`${key} → "${field}" (not in model)`);
+  for (const [key, field] of FIELD_CHECKS) {
+    if (options[field] && !fieldNames.includes(options[field])) {
+      missing.push(`${key} → "${options[field]}" (not in model)`);
     }
   }
   return missing;
 }
+
+// ─── Deck scanning ──────────────────────────────────────────────
 
 /**
  * Scan deck and build needs map.
@@ -169,21 +185,17 @@ async function scanDeck(anki, deckName, options) {
   }
 
   const needsMap = new Map();
-  const stats = {
-    total: 0,
-    emptySentence: 0,
-    badSentence: 0,
-    missingSentenceAudio: 0,
-    missingWordAudio: 0,
-  };
+  const stats = { total: 0, emptySentence: 0, badSentence: 0, missingSentenceAudio: 0, missingWordAudio: 0 };
+  const sentenceField = options.sentence || 'sentence';
+  const audioField = options.audio || 'audio';
+
+  const exprField = options.expression || 'expression';
 
   for (const note of allNotes) {
-    const expr = note.fields?.expression?.value?.trim();
+    const expr = note.fields?.[exprField]?.value?.trim();
     if (!expr) continue;
     stats.total++;
 
-    const sentenceField = options.sentence || 'sentence';
-    const audioField = options.audio || 'audio';
     const sentence = note.fields?.[sentenceField]?.value || '';
     const audio = note.fields?.[audioField]?.value || '';
     const hasSentence = sentence.trim().length > 0;
@@ -220,12 +232,15 @@ async function scanDeck(anki, deckName, options) {
 // ─── Checkpoint (resume) support ─────────────────────────────────
 
 const CHECKPOINT_DIR = path.resolve('.odh-checkpoints');
-const CHECKPOINT_FILE = (deckName) => path.join(CHECKPOINT_DIR, `${deckName}.json`);
+
+function checkpointPath(deckName) {
+  return path.join(CHECKPOINT_DIR, `${deckName}.json`);
+}
 
 function loadCheckpoint(deckName) {
   try {
-    if (fs.existsSync(CHECKPOINT_FILE(deckName))) {
-      return new Set(JSON.parse(fs.readFileSync(CHECKPOINT_FILE(deckName), 'utf8')));
+    if (fs.existsSync(checkpointPath(deckName))) {
+      return new Set(JSON.parse(fs.readFileSync(checkpointPath(deckName), 'utf8')));
     }
   } catch {}
   return new Set();
@@ -233,10 +248,10 @@ function loadCheckpoint(deckName) {
 
 function saveCheckpoint(deckName, completed) {
   if (!fs.existsSync(CHECKPOINT_DIR)) fs.mkdirSync(CHECKPOINT_DIR, { recursive: true });
-  fs.writeFileSync(CHECKPOINT_FILE(deckName), JSON.stringify([...completed]), 'utf8');
+  fs.writeFileSync(checkpointPath(deckName), JSON.stringify([...completed]), 'utf8');
 }
 
-// ─── Main entry points ──────────────────────────────────────────
+// ─── Stats entry point ──────────────────────────────────────────
 
 /**
  * Stats-only mode: scan and print gap statistics, no modifications.
@@ -272,17 +287,16 @@ export async function statsDeck({ deckName, options }) {
   console.log(`  Missing sentence audio:  ${stats.missingSentenceAudio}`);
   console.log(`  Missing word audio:      ${stats.missingWordAudio}`);
   console.log('─'.repeat(50));
-  const healthy = stats.total - new Set([
-    ...Array(stats.emptySentence).fill(0),
-  ]).size;
 }
+
+// ─── Backfill entry point ───────────────────────────────────────
 
 /**
  * Full backfill mode.
  */
 export async function backfillDeck({
   deckName, options, dryRun = false, outputPath = null,
-  limit = 0, resume = false, statsOnly = false,
+  limit = 0, resume = false,
 }) {
   const anki = new AnkiConnect(options.ankiHost);
   const version = await anki.getVersion();
@@ -298,7 +312,6 @@ export async function backfillDeck({
   if (limit > 0) console.log(`Limit: ${limit} expressions`);
   console.log('');
 
-  // Validate config
   const configErrors = await validateConfig(anki, options);
   if (configErrors.length) {
     console.error('Config validation failed:');
@@ -317,13 +330,11 @@ export async function backfillDeck({
     return [];
   }
 
-  // Apply resume (skip already-completed expressions)
   const checkpoint = resume ? loadCheckpoint(deckName) : new Set();
   if (resume && checkpoint.size > 0) {
     console.log(`Resume: skipping ${checkpoint.size} already-completed expressions.\n`);
   }
 
-  // Build ordered list, apply limit, filter resume
   let expressionList = [...needsMap.entries()];
   if (limit > 0) expressionList = expressionList.slice(0, limit);
 
@@ -331,25 +342,21 @@ export async function backfillDeck({
   let processed = 0;
 
   for (const [exprKey, needs] of expressionList) {
-    // Get original expression from first note
     const firstNoteId = needs.noteIds[0];
     const firstNote = notesMap.get(firstNoteId);
-    const expression = firstNote?.fields?.expression?.value?.trim() || exprKey;
+    const exprField = options.expression || 'expression';
+    const expression = firstNote?.fields?.[exprField]?.value?.trim() || exprKey;
 
-    // Resume: skip if already completed
-    if (resume && checkpoint.has(expression.toLowerCase())) {
-      continue;
-    }
+    if (resume && checkpoint.has(expression.toLowerCase())) continue;
 
     processed++;
-    process.stdout.write(`[${processed}/${Math.min(needsMap.size, limit || needsMap.size)}] ${expression} ... `);
+    process.stdout.write(
+      `[${processed}/${Math.min(needsMap.size, limit || needsMap.size)}] ${expression} ... `
+    );
 
     const reportEntry = {
-      expression,
-      noteIds: needs.noteIds,
-      sentenceFilled: 0,
-      sentenceAudioAdded: 0,
-      wordAudioAdded: 0,
+      expression, noteIds: needs.noteIds,
+      sentenceFilled: 0, sentenceAudioAdded: 0, wordAudioAdded: 0,
       errors: [],
     };
 
@@ -359,120 +366,29 @@ export async function backfillDeck({
       dictResult = await lookupWord(expression, options.lookupRetries);
     }
 
-    let exampleSentence = getExampleSentence(dictResult, expression);
-
-    let audioUrl = null;
-    if (dictResult?.[0]?.audios?.length > 0) {
-      audioUrl = dictResult[0].audios[Number(options.preferredaudio) || 0];
-    }
+    const exampleSentence = getExampleSentence(dictResult, expression);
+    const audioUrl = dictResult?.[0]?.audios?.length > 0
+      ? dictResult[0].audios[Number(options.preferredaudio) || 0]
+      : null;
 
     // Apply to each note with this expression
     for (const noteId of needs.noteIds) {
       const note = notesMap.get(noteId);
       if (!note) continue;
-
-      const sentenceField = options.sentence || 'sentence';
-      const audioField = options.audio || 'audio';
-      const currentSentence = note.fields?.[sentenceField]?.value || '';
-      const currentAudio = note.fields?.[audioField]?.value || '';
-      const hasSentence = currentSentence.trim().length > 0;
-      const sentenceIsBad = hasSentence && isBadSentence(currentSentence, expression);
-      const hasSentenceAudio = currentSentence.includes('[sound:');
-      const needsReplaceSentence = (!hasSentence || sentenceIsBad) && exampleSentence;
-
-      // 1. Fill / Replace Sentence
-      let effectiveSentence = currentSentence;
-      if (needsReplaceSentence) {
-        const boldSentence = exampleSentence.replace(
-          new RegExp(`\\b(${escapeRegex(expression)})\\b`, 'gi'),
-          '<b>$1</b>'
-        );
-        if (dryRun) {
-          const label = sentenceIsBad ? 'Replace' : 'Sentence';
-          console.log(`\n    ${label} → "${boldSentence.substring(0, 60)}..."`);
-          effectiveSentence = boldSentence;
-          reportEntry.sentenceFilled++;
-        } else {
-          try {
-            await anki.updateNoteFields({ id: noteId, fields: { [sentenceField]: boldSentence } });
-            note.fields[sentenceField] = { value: boldSentence, order: note.fields[sentenceField]?.order ?? 0 };
-            effectiveSentence = boldSentence;
-            reportEntry.sentenceFilled++;
-          } catch (err) {
-            reportEntry.errors.push(`sentence fill failed: ${err.message}`);
-          }
-        }
-      }
-
-      // 2. Sentence Audio (TTS)
-      const needsNewTts = needsReplaceSentence
-        ? true
-        : (!sentenceIsBad && !hasSentenceAudio && !effectiveSentence.includes('[sound:'));
-
-      if (needsNewTts) {
-        const cleanText = stripHtml(effectiveSentence);
-        if (cleanText) {
-          if (dryRun) {
-            console.log(`    TTS → ${cleanText.substring(0, 60)}...`);
-            reportEntry.sentenceAudioAdded++;
-          } else {
-            const tts = generateTextAudio(cleanText, expression, options.ttsVoice, 2);
-            if (tts) {
-              try {
-                await anki.storeMediaFile(tts.filename, tts.data);
-                const newValue = effectiveSentence + `[sound:${tts.filename}]`;
-                await anki.updateNoteFields({ id: noteId, fields: { [sentenceField]: newValue } });
-                reportEntry.sentenceAudioAdded++;
-              } catch (err) {
-                reportEntry.errors.push(`sentence audio failed: ${err.message}`);
-              }
-            }
-          }
-        }
-      }
-
-      // 3. Word Audio
-      if (!currentAudio && audioUrl) {
-        const filename = `ODH_${options.dictSelected}_${encodeURIComponent(expression)}_0.mp3`;
-        if (dryRun) {
-          console.log(`    Word Audio → ${filename}`);
-          reportEntry.wordAudioAdded++;
-        } else {
-          try {
-            const audioData = await downloadAudio(audioUrl);
-            if (audioData) {
-              await anki.storeMediaFile(filename, audioData);
-              await anki.updateNoteFields({ id: noteId, fields: { [audioField]: `[sound:${filename}]` } });
-              reportEntry.wordAudioAdded++;
-            } else {
-              reportEntry.errors.push('word audio download failed');
-            }
-          } catch (err) {
-            reportEntry.errors.push(`word audio failed: ${err.message}`);
-          }
-        }
-      }
+      await processNote({
+        note, noteId, expression, exampleSentence, audioUrl,
+        options, anki, dryRun, reportEntry,
+      });
     }
 
-    // Status line
-    const parts = [];
-    if (reportEntry.sentenceFilled) parts.push(`sentence×${reportEntry.sentenceFilled}`);
-    else if (needs.needsSentence && !exampleSentence) parts.push('no example available');
-    if (reportEntry.sentenceAudioAdded) parts.push(`sentence-audio×${reportEntry.sentenceAudioAdded}`);
-    if (reportEntry.wordAudioAdded) parts.push(`word-audio×${reportEntry.wordAudioAdded}`);
-    else if (needs.needsWordAudio && !audioUrl) parts.push('no audio in dict');
-    if (reportEntry.errors.length) parts.push(`${reportEntry.errors.length} errors`);
-
-    console.log(parts.length ? parts.join(', ') : 'ok (no changes)');
+    console.log(formatStatusLine(reportEntry, needs, exampleSentence, audioUrl));
     results.push(reportEntry);
 
-    // Save checkpoint
     if (!dryRun) {
       checkpoint.add(expression.toLowerCase());
       saveCheckpoint(deckName, checkpoint);
     }
 
-    // Delay between dict lookups
     if (needs.needsSentence || needs.needsWordAudio) {
       if (processed < expressionList.length && options.lookupDelayMs > 0) {
         await sleep(options.lookupDelayMs);
@@ -480,7 +396,159 @@ export async function backfillDeck({
     }
   }
 
-  // Print summary
+  printSummary(results);
+
+  if (outputPath) {
+    fs.writeFileSync(outputPath, JSON.stringify(results, null, 2), 'utf8');
+    console.log(`Report: ${outputPath}`);
+  }
+
+  return results;
+}
+
+// ─── Per-note processing ────────────────────────────────────────
+
+async function processNote({
+  note, noteId, expression, exampleSentence, audioUrl,
+  options, anki, dryRun, reportEntry,
+}) {
+  const sentenceField = options.sentence || 'sentence';
+  const audioField = options.audio || 'audio';
+  const currentSentence = note.fields?.[sentenceField]?.value || '';
+  const currentAudio = note.fields?.[audioField]?.value || '';
+  const hasSentence = currentSentence.trim().length > 0;
+  const sentenceIsBad = hasSentence && isBadSentence(currentSentence, expression);
+  const hasSentenceAudio = currentSentence.includes('[sound:');
+  const needsReplaceSentence = (!hasSentence || sentenceIsBad) && exampleSentence;
+
+  // 1. Fill / Replace Sentence
+  const effectiveSentence = await fillSentence({
+    currentSentence, exampleSentence, expression, sentenceIsBad,
+    needsReplaceSentence, sentenceField, noteId, note, anki, dryRun, reportEntry,
+  });
+
+  // 2. Sentence Audio (TTS)
+  const needsNewTts = needsReplaceSentence ||
+    (!sentenceIsBad && !hasSentenceAudio && !effectiveSentence.includes('[sound:'));
+  if (needsNewTts) {
+    await addSentenceAudio({
+      effectiveSentence, expression, sentenceField, noteId,
+      options, anki, dryRun, reportEntry,
+    });
+  }
+
+  // 3. Word Audio
+  if (!currentAudio && audioUrl) {
+    await addWordAudio({
+      audioUrl, expression, audioField, noteId,
+      options, anki, dryRun, reportEntry,
+    });
+  }
+}
+
+async function fillSentence({
+  currentSentence, exampleSentence, expression, sentenceIsBad,
+  needsReplaceSentence, sentenceField, noteId, note, anki, dryRun, reportEntry,
+}) {
+  if (!needsReplaceSentence) return currentSentence;
+
+  const boldSentence = exampleSentence.replace(
+    new RegExp(`\\b(${escapeRegex(expression)})\\b`, 'gi'),
+    '<b>$1</b>'
+  );
+
+  if (dryRun) {
+    const label = sentenceIsBad ? 'Replace' : 'Sentence';
+    console.log(`\n    ${label} → "${boldSentence.substring(0, 60)}..."`);
+    reportEntry.sentenceFilled++;
+    return boldSentence;
+  }
+
+  try {
+    await anki.updateNoteFields({ id: noteId, fields: { [sentenceField]: boldSentence } });
+    note.fields[sentenceField] = { value: boldSentence, order: note.fields[sentenceField]?.order ?? 0 };
+    reportEntry.sentenceFilled++;
+    return boldSentence;
+  } catch (err) {
+    reportEntry.errors.push(`sentence fill failed: ${err.message}`);
+    return currentSentence;
+  }
+}
+
+async function addSentenceAudio({
+  effectiveSentence, expression, sentenceField, noteId,
+  options, anki, dryRun, reportEntry,
+}) {
+  const cleanText = stripHtml(effectiveSentence);
+  if (!cleanText) return;
+
+  if (dryRun) {
+    console.log(`    TTS → ${cleanText.substring(0, 60)}...`);
+    reportEntry.sentenceAudioAdded++;
+    return;
+  }
+
+  const tts = generateTextAudio(cleanText, expression, options.ttsVoice, 2);
+  if (!tts) return;
+
+  try {
+    await anki.storeMediaFile(tts.filename, tts.data);
+    await anki.updateNoteFields({
+      id: noteId,
+      fields: { [sentenceField]: effectiveSentence + `[sound:${tts.filename}]` },
+    });
+    reportEntry.sentenceAudioAdded++;
+  } catch (err) {
+    reportEntry.errors.push(`sentence audio failed: ${err.message}`);
+  }
+}
+
+async function addWordAudio({
+  audioUrl, expression, audioField, noteId,
+  options, anki, dryRun, reportEntry,
+}) {
+  const filename = `ODH_${options.dictSelected}_${encodeURIComponent(expression)}_0.mp3`;
+
+  if (dryRun) {
+    console.log(`    Word Audio → ${filename}`);
+    reportEntry.wordAudioAdded++;
+    return;
+  }
+
+  try {
+    const audioData = await downloadAudio(audioUrl);
+    if (!audioData) {
+      reportEntry.errors.push('word audio download failed');
+      return;
+    }
+    await anki.storeMediaFile(filename, audioData);
+    await anki.updateNoteFields({ id: noteId, fields: { [audioField]: `[sound:${filename}]` } });
+    reportEntry.wordAudioAdded++;
+  } catch (err) {
+    reportEntry.errors.push(`word audio failed: ${err.message}`);
+  }
+}
+
+// ─── Reporting ──────────────────────────────────────────────────
+
+function formatStatusLine(reportEntry, needs, exampleSentence, audioUrl) {
+  const parts = [];
+  if (reportEntry.sentenceFilled) {
+    parts.push(`sentence×${reportEntry.sentenceFilled}`);
+  } else if (needs.needsSentence && !exampleSentence) {
+    parts.push('no example available');
+  }
+  if (reportEntry.sentenceAudioAdded) parts.push(`sentence-audio×${reportEntry.sentenceAudioAdded}`);
+  if (reportEntry.wordAudioAdded) {
+    parts.push(`word-audio×${reportEntry.wordAudioAdded}`);
+  } else if (needs.needsWordAudio && !audioUrl) {
+    parts.push('no audio in dict');
+  }
+  if (reportEntry.errors.length) parts.push(`${reportEntry.errors.length} errors`);
+  return parts.length ? parts.join(', ') : 'ok (no changes)';
+}
+
+function printSummary(results) {
   const totalSentence = results.reduce((s, r) => s + r.sentenceFilled, 0);
   const totalSentenceAudio = results.reduce((s, r) => s + r.sentenceAudioAdded, 0);
   const totalWordAudio = results.reduce((s, r) => s + r.wordAudioAdded, 0);
@@ -492,15 +560,4 @@ export async function backfillDeck({
   console.log(`Sentence audio added: ${totalSentenceAudio}`);
   console.log(`Word audio added:     ${totalWordAudio}`);
   console.log(`Errors:               ${totalErrors}`);
-
-  if (outputPath) {
-    fs.writeFileSync(outputPath, JSON.stringify(results, null, 2), 'utf8');
-    console.log(`Report: ${outputPath}`);
-  }
-
-  return results;
-}
-
-function escapeRegex(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

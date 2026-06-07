@@ -19,6 +19,7 @@ const DEFAULTS = {
   duplicate: true,
   lookupDelayMs: 500,
   lookupRetries: 2,
+  concurrency: 5,
   ankiHost: 'http://127.0.0.1:8765',
 };
 
@@ -38,6 +39,7 @@ export function loadConfig(configPath, overrides = {}) {
   options.maxexample = Number(options.maxexample) || 2;
   options.lookupDelayMs = Number(options.lookupDelayMs) ?? 500;
   options.lookupRetries = Number(options.lookupRetries) ?? 2;
+  options.concurrency = Number(options.concurrency) || 5;
   options.dictSelected = options.dict;
   return options;
 }

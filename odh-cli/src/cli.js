@@ -14,6 +14,7 @@ import { formatNote } from './format-note.js';
 import { AnkiConnect } from './ankiconnect.js';
 import { generateTextAudio } from './tts.js';
 import { backfillDeck, statsDeck } from './backfill.js';
+import { importKindleDb } from './kindle-import.js';
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -136,9 +137,17 @@ async function main() {
     .option('--backfill', 'Backfill missing Sentence / Audio fields on existing notes')
     .option('--stats', 'Scan deck and print gap statistics (no modifications)')
     .option('--resume', 'Resume from last checkpoint (with --backfill)')
+    .option('--kindle-db <path>', 'Import Kindle vocabulary from vocab.db')
+    .option('--kindle-book <name>', 'Filter to specific book (with --kindle-db)')
     .parse();
 
   const opts = program.opts();
+
+  if (opts.kindleDb) {
+    const options = loadConfig(opts.config);
+    await importKindleDb({ dbPath: opts.kindleDb, options, dryRun: !!opts.dryRun, bookFilter: opts.kindleBook || null });
+    return;
+  }
 
   if (opts.stats) {
     const overrides = {};
@@ -175,7 +184,7 @@ async function main() {
   }
 
   if (!opts.words) {
-    console.error('Error: --words is required (unless using --backfill, --stats, --import-corpus, or --query)');
+    console.error('Error: --words is required (unless using --backfill, --stats, --import-corpus, --kindle-db, or --query)');
     process.exit(1);
   }
 
